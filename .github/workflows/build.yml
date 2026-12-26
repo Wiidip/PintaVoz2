@@ -1,0 +1,14 @@
+name: Compilar PintaVoz
+on: [push, workflow_dispatch]
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -B build
+      - run: cmake --build build --config Release --target PintaVoz_VST3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PintaVoz-Windows
+          path: build/PintaVoz_artefacts/Release/VST3
+          if-no-files-found: error

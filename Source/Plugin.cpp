@@ -1,5 +1,8 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 
+struct Stroke { int start, end, fx; };
+// 0 Eco, 1 Reversa, 2 Tartamudeo, 3 Demonio, 4 Cinta, 5 Doble, 6 Telefono
+
 class Processor : public juce::AudioProcessor
 {
 public:
@@ -10,7 +13,9 @@ public:
     // Datos usados por la ventana (solo desde el hilo de la interfaz)
     juce::AudioBuffer<float> dry, rendered;
     double fileRate = 44100.0;
-    juce::Array<juce::Range<int>> strokes;
+    juce::Array<Stroke> strokes;
+    juce::String sourcePath;
+    std::atomic<double> bpm { 120.0 };
 
     std::atomic<bool> playing { false };
 
@@ -26,20 +31,68 @@ public:
         dry.setSize (2, (int) reader->lengthInSamples);
         reader->read (&dry, 0, dry.getNumSamples(), 0, true, true);
         fileRate = reader->sampleRate;
+        sourcePath = file.getFullPathName();
         strokes.clear();
         render();
         return true;
     }
 
-    // Aplica un eco solo a las zonas pintadas
+    // Sonido del efecto en la muestra n de una zona de "len" muestras que empieza en "a"
+    float effect (int fx, int ch, int a, int n, int len) const
+    {
+        auto at = [this, ch] (double pos)
+        {
+            const int last = dry.getNumSamples() - 1;
+            pos = juce::jlimit (0.0, (double) last, pos);
+            const int i = (int) pos;
+            const float f = (float) (pos - i);
+            return dry.getSample (ch, i) * (1.0f - f) + dry.getSample (ch, juce::jmin (i + 1, last)) * f;
+        };
+
+        if (fx == 1) return at (a + len - 1 - n);
+
+        if (fx == 2)
+        {
+            const int slice = juce::jmax (1, (int) (60.0 / bpm * fileRate / 4.0)); // semicorchea
+            const int k = n % slice;
+            const float g = juce::jmin (1.0f, juce::jmin (k, slice - k) / (float) (fileRate * 0.003));
+            return at (a + k) * g;
+        }
+
+        if (fx == 3) // voz grave
+        {
+            const double grain = fileRate * 0.05;
+            float sum = 0.0f;
+            for (int t = 0; t < 2; ++t)
+            {
+                const double ph = std::fmod (n / grain + 0.5 * t, 1.0);
+                const double w = std::sin (juce::MathConstants<double>::pi * ph);
+                sum += at (a + n - ph * grain * 0.3) * (float) (w * w);
+            }
+            return sum;
+        }
+
+        if (fx == 4) // frenado de cinta
+            return at (a + n - (double) n * n / (2.0 * len)) * std::pow (1.0f - n / (float) len, 0.3f);
+
+        if (fx == 5) // doble voz
+        {
+            const double delay = fileRate * (0.022 + 0.004 * std::sin (n * 4.0 / fileRate));
+            return 0.75f * (at (a + n) + 0.8f * at (a + n - delay));
+        }
+
+        return at (a + n);
+    }
+
     void render()
     {
         const int length = dry.getNumSamples();
         if (length == 0) return;
 
-        const int total = length + (int) (fileRate * 3.0);
-        const int delay = (int) (fileRate * 0.25);
-        const int fade  = (int) (fileRate * 0.01);
+        const int total = length + (int) (fileRate * 4.0);
+        const int delay = juce::jmax (1, (int) (60.0 / bpm * fileRate / 2.0)); // corchea
+        const int fade  = juce::jmax (1, (int) (fileRate * 0.01));
+        auto ramp = [fade] (int n, int len) { return juce::jmin (1.0f, juce::jmin (n, len - n) / (float) fade); };
 
         juce::AudioBuffer<float> out (2, total);
         out.clear();
@@ -47,16 +100,34 @@ public:
         for (int ch = 0; ch < 2; ++ch)
         {
             out.copyFrom (ch, 0, dry, ch, 0, length);
-
             std::vector<float> send ((size_t) total, 0.0f), wet ((size_t) total, 0.0f);
 
-            for (auto s : strokes)
-                for (int i = s.getStart(); i < s.getEnd(); ++i)
+            for (auto st : strokes)
+            {
+                const int len = st.end - st.start;
+
+                if (st.fx == 0)
                 {
-                    const int edge = juce::jmin (i - s.getStart(), s.getEnd() - i);
-                    const float gain = juce::jmin (1.0f, edge / (float) fade);
-                    send[(size_t) i] = dry.getSample (ch, i) * gain;
+                    for (int n = 0; n < len; ++n)
+                        send[(size_t) (st.start + n)] = dry.getSample (ch, st.start + n) * ramp (n, len);
+                    continue;
                 }
+
+                juce::IIRFilter high, low;
+                high.setCoefficients (juce::IIRCoefficients::makeHighPass (fileRate, 500.0));
+                low.setCoefficients (juce::IIRCoefficients::makeLowPass (fileRate, 2800.0));
+
+                for (int n = 0; n < len; ++n)
+                {
+                    float x = effect (st.fx, ch, st.start, n, len);
+                    if (st.fx == 6)
+                        x = juce::jlimit (-0.7f, 0.7f, 2.0f * low.processSingleSampleRaw (high.processSingleSampleRaw (x)));
+
+                    const float g = ramp (n, len);
+                    const float old = out.getSample (ch, st.start + n);
+                    out.setSample (ch, st.start + n, old * (1.0f - g) + x * g);
+                }
+            }
 
             for (int i = delay; i < total; ++i)
             {
@@ -81,6 +152,11 @@ public:
 
     void processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override
     {
+        if (auto* head = getPlayHead())
+            if (auto pos = head->getPosition())
+                if (auto tempo = pos->getBpm())
+                    if (*tempo > 20.0) bpm = *tempo;
+
         const juce::SpinLock::ScopedTryLockType sl (lock);
         if (! sl.isLocked() || ! playing) return;
 
@@ -130,8 +206,32 @@ public:
     void setCurrentProgram (int) override {}
     const juce::String getProgramName (int) override { return {}; }
     void changeProgramName (int, const juce::String&) override {}
-    void getStateInformation (juce::MemoryBlock&) override {}
-    void setStateInformation (const void*, int) override {}
+    void getStateInformation (juce::MemoryBlock& data) override
+    {
+        juce::MemoryOutputStream out (data, false);
+        out.writeString (sourcePath);
+        out.writeDouble (bpm);
+        out.writeInt (strokes.size());
+        for (auto st : strokes) { out.writeInt (st.start); out.writeInt (st.end); out.writeInt (st.fx); }
+    }
+
+    void setStateInformation (const void* data, int size) override
+    {
+        juce::MemoryInputStream in (data, (size_t) size, false);
+        const juce::String path = in.readString();
+        const double tempo = in.readDouble();
+        if (! juce::File::isAbsolutePath (path) || ! load (juce::File (path))) return;
+        if (tempo > 20.0) bpm = tempo;
+
+        for (int i = in.readInt(); i > 0 && ! in.isExhausted(); --i)
+        {
+            Stroke st;
+            st.start = in.readInt(); st.end = in.readInt(); st.fx = in.readInt();
+            if (st.start >= 0 && st.end > st.start && st.end <= dry.getNumSamples())
+                strokes.add (st);
+        }
+        render();
+    }
 
 private:
     juce::SpinLock lock;
@@ -146,13 +246,17 @@ public:
     {
         for (auto* b : { &open, &play, &stop, &undo, &save })
             addAndMakeVisible (b);
+        fx.addItemList ({ "Eco", "Reversa", "Tartamudeo", "Demonio", "Cinta", "Doble", "Telefono" }, 1);
+        fx.setSelectedId (1);
+        addAndMakeVisible (fx);
 
         open.onClick = [this] { chooseFile(); };
-        play.onClick = [this] { proc.play(); };
+        play.onClick = [this] { proc.render(); proc.play(); };
         stop.onClick = [this] { proc.playing = false; };
         undo.onClick = [this] { proc.strokes.removeLast(); proc.render(); repaint(); };
         save.onClick = [this]
         {
+            proc.render();
             auto f = proc.exportWav();
             message = f == juce::File() ? juce::String ("No se pudo exportar")
                                         : "Guardado en Documentos/PintaVoz: " + f.getFileName();
@@ -172,9 +276,19 @@ public:
         const int n = proc.dry.getNumSamples();
         if (n > 0)
         {
-            g.setColour (juce::Colour (0x66ff8a3d));
-            for (auto s : proc.strokes) paintRegion (g, s.getStart(), s.getEnd());
-            if (dragging) paintRegion (g, juce::jmin (from, to), juce::jmax (from, to));
+            for (auto s : proc.strokes)
+            {
+                g.setColour (colourFor (s.fx));
+                paintRegion (g, s.start, s.end);
+                g.setColour (juce::Colours::white);
+                g.drawText (fx.getItemText (s.fx), wave.getX() + (int) ((juce::int64) s.start * wave.getWidth() / n),
+                            wave.getY() + 4, 90, 16, juce::Justification::centredLeft);
+            }
+            if (dragging)
+            {
+                g.setColour (colourFor (fx.getSelectedItemIndex()));
+                paintRegion (g, juce::jmin (from, to), juce::jmax (from, to));
+            }
 
             g.setColour (juce::Colours::white);
             for (int x = 0; x < wave.getWidth(); ++x)
@@ -194,8 +308,9 @@ public:
     void resized() override
     {
         auto top = getLocalBounds().reduced (12).removeFromTop (32);
+        fx.setBounds (top.removeFromLeft (122).reduced (4, 0));
         for (auto* b : { &open, &play, &stop, &undo, &save })
-            b->setBounds (top.removeFromLeft (140).reduced (4, 0));
+            b->setBounds (top.removeFromLeft (122).reduced (4, 0));
         wave = getLocalBounds().reduced (12).withTrimmedTop (44).withTrimmedBottom (28);
     }
 
@@ -217,7 +332,7 @@ public:
         dragging = false;
         if (std::abs (to - from) > (int) (proc.fileRate * 0.03))
         {
-            proc.strokes.add ({ juce::jmin (from, to), juce::jmax (from, to) });
+            proc.strokes.add ({ juce::jmin (from, to), juce::jmax (from, to), fx.getSelectedItemIndex() });
             proc.render();
         }
         repaint();
@@ -227,6 +342,11 @@ public:
     void filesDropped (const juce::StringArray& files, int, int) override { loadFile (juce::File (files[0])); }
 
 private:
+    static juce::Colour colourFor (int i)
+    {
+        return juce::Colour::fromHSV (i / 7.0f, 0.75f, 0.95f, 0.4f);
+    }
+
     int sampleAt (int x) const
     {
         const double r = juce::jlimit (0.0, 1.0, (x - wave.getX()) / (double) wave.getWidth());
@@ -242,7 +362,7 @@ private:
     void loadFile (const juce::File& f)
     {
         proc.playing = false;
-        message = proc.load (f) ? "Arrastra sobre una palabra para ponerle eco"
+        message = proc.load (f) ? "Elige un efecto y arrastra sobre una palabra"
                                 : "No pude abrir ese audio (usa WAV de menos de 10 minutos)";
         repaint();
     }
@@ -256,6 +376,7 @@ private:
     }
 
     Processor& proc;
+    juce::ComboBox fx;
     juce::TextButton open { "Abrir voz" }, play { "Escuchar" }, stop { "Parar" },
                      undo { "Deshacer" }, save { "Exportar WAV" };
     std::unique_ptr<juce::FileChooser> chooser;

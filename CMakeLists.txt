@@ -9,10 +9,10 @@ FetchContent_Declare(JUCE GIT_REPOSITORY https://github.com/juce-framework/JUCE.
 FetchContent_MakeAvailable(JUCE)
 
 juce_add_plugin(PintaVoz
-    PRODUCT_NAME "PintaVoz"
-    COMPANY_NAME "MiEstudio"
-    PLUGIN_MANUFACTURER_CODE Mest
-    PLUGIN_CODE Pvz1
+    PRODUCT_NAME "Wiidi EFX"
+    COMPANY_NAME "Wiidi"
+    PLUGIN_MANUFACTURER_CODE Wiid
+    PLUGIN_CODE Wefx
     FORMATS VST3)
 
 target_sources(PintaVoz PRIVATE Source/Plugin.cpp)
